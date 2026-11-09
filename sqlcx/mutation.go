@@ -10,46 +10,78 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// The mutation builders follow the layout of Select: the generic types are
+// thin typed wrappers and every clause lives in a non-generic core, so the
+// per-model instantiations stay small.
+
 // Assignment is one SET column = value for a table with model M.
-type Assignment[M any] struct {
+type Assignment[M any] struct{ assignment }
+
+// assignment is the model independent part of an Assignment.
+type assignment struct {
 	a   ast.Assignment
 	err error
 }
 
+func assignmentsOf[M any](as []Assignment[M]) []assignment {
+	out := make([]assignment, len(as))
+	for i, a := range as {
+		out[i] = a.assignment
+	}
+	return out
+}
+
+func assignNode(name string, v ast.Node) assignment {
+	return assignment{a: ast.Assignment{Column: name, Value: v}}
+}
+
 // Assign is column = v with a non-NULL value.
 func Assign[M, V any](c Assignable[M, V], v V) Assignment[M] {
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: param(v)}}
+	return Assignment[M]{assignNode(c.column().name, param(v))}
 }
 
 // AssignExpr is column = e, for expressions such as c.Add(1) or a JSONB
 // SetPath.
 func AssignExpr[M, V any](c Assignable[M, V], e Typed[V]) Assignment[M] {
+	return Assignment[M]{assignExpr(c.column().name, e)}
+}
+
+func assignExpr(name string, e Expr) assignment {
 	if e == nil || e.node() == nil {
-		return Assignment[M]{err: fmt.Errorf("sqlcx: empty expression assigned to %s", c.column().name)}
+		return assignment{err: fmt.Errorf("sqlcx: empty expression assigned to %s", name)}
 	}
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: e.node()}}
+	return assignNode(name, e.node())
 }
 
 // AssignNull is column = NULL. Only nullable columns are accepted.
 func AssignNull[M any](c NullableColumn[M]) Assignment[M] {
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: ast.Null}}
+	return Assignment[M]{assignNode(c.column().name, ast.Null)}
 }
 
 // AssignField is column = v where v has the model field type T, for example
 // a pgtype.Text taken from a sqlc model. An invalid (Valid=false) value
 // stores NULL, so this is the explicit way to write a possibly-NULL value.
 func AssignField[M, T any](c FieldColumn[M, T], v T) Assignment[M] {
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: param(v)}}
+	return Assignment[M]{assignNode(c.column().name, param(v))}
 }
 
 // AssignDefault is column = DEFAULT.
 func AssignDefault[M any](c ColumnOf[M]) Assignment[M] {
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: ast.Default}}
+	return Assignment[M]{assignNode(c.column().name, ast.Default)}
 }
 
 // AssignExcluded is column = EXCLUDED.column, for ON CONFLICT DO UPDATE.
 func AssignExcluded[M any](c ColumnOf[M]) Assignment[M] {
-	return Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: ast.Excluded{Name: c.column().name}}}
+	return Assignment[M]{assignExcluded(c.column().name)}
+}
+
+func assignExcluded(name string) assignment {
+	return assignNode(name, ast.Excluded{Name: name})
+}
+
+// assignArith is column = column op by, for Increment and Decrement.
+func assignArith(c Expr, name, op string, by any) assignment {
+	return assignNode(name, &ast.Binary{Op: op, L: c.node(), R: param(by), P: ast.PrecAdd})
 }
 
 func checkDuplicate(set []ast.Assignment, name string) error {
@@ -65,68 +97,87 @@ func checkDuplicate(set []ast.Assignment, name string) error {
 
 // Update is an immutable UPDATE builder for a table with model M.
 type Update[M any] struct {
-	t        *Table[M]
-	st       *ast.Update
+	t *Table[M]
+	c *updateCore
+}
+
+// updateCore is the model independent state of an Update; it is never
+// modified after being returned.
+type updateCore struct {
+	st       ast.Update
 	allowAll bool
 	err      error
 }
 
-func (u Update[M]) clone() Update[M] {
-	st := *u.st
-	u.st = &st
-	return u
+func (u Update[M]) next(c *updateCore) Update[M] { return Update[M]{t: u.t, c: c} }
+
+func (c *updateCore) clone() *updateCore {
+	cp := *c
+	return &cp
 }
 
-func (u Update[M]) fail(err error) Update[M] {
-	if u.err == nil {
-		u.err = err
+func (c *updateCore) fail(err error) *updateCore {
+	if c.err != nil {
+		return c
 	}
-	return u
+	cp := c.clone()
+	cp.err = err
+	return cp
+}
+
+func (c *updateCore) assign(as ...assignment) *updateCore {
+	c = c.clone()
+	for _, a := range as {
+		if a.err != nil {
+			return c.fail(a.err)
+		}
+		if err := checkDuplicate(c.st.Set, a.a.Column); err != nil {
+			return c.fail(err)
+		}
+		c.st.Set = append(slices.Clip(c.st.Set), a.a)
+	}
+	return c
 }
 
 // Assign adds assignments.
 func (u Update[M]) Assign(as ...Assignment[M]) Update[M] {
-	u = u.clone()
-	for _, a := range as {
-		if a.err != nil {
-			return u.fail(a.err)
-		}
-		if err := checkDuplicate(u.st.Set, a.a.Column); err != nil {
-			return u.fail(err)
-		}
-		u.st.Set = append(slices.Clip(u.st.Set), a.a)
-	}
-	return u
+	return u.next(u.c.assign(assignmentsOf(as)...))
 }
 
 // Set assigns a non-NULL value. The value type is checked against the
 // column at compile time:
 //
 //	u.Update().Set(u.Name, "Tim").Set(u.Age, 30)
-func (u Update[M]) Set[V any](c Assignable[M, V], v V) Update[M] { return u.Assign(Assign(c, v)) }
+func (u Update[M]) Set[V any](c Assignable[M, V], v V) Update[M] {
+	return u.next(u.c.assign(assignNode(c.column().name, param(v))))
+}
 
 // SetExpr assigns an expression of the column's value type.
 func (u Update[M]) SetExpr[V any](c Assignable[M, V], e Typed[V]) Update[M] {
-	return u.Assign(AssignExpr(c, e))
+	return u.next(u.c.assign(assignExpr(c.column().name, e)))
 }
 
 // SetNull assigns NULL; only nullable columns compile.
-func (u Update[M]) SetNull(c NullableColumn[M]) Update[M] { return u.Assign(AssignNull(c)) }
+func (u Update[M]) SetNull(c NullableColumn[M]) Update[M] {
+	return u.next(u.c.assign(assignNode(c.column().name, ast.Null)))
+}
 
 // SetField assigns a value of the model field type (see AssignField).
 func (u Update[M]) SetField[T any](c FieldColumn[M, T], v T) Update[M] {
-	return u.Assign(AssignField(c, v))
+	return u.next(u.c.assign(assignNode(c.column().name, param(v))))
 }
 
 // SetDefault assigns DEFAULT.
-func (u Update[M]) SetDefault(c ColumnOf[M]) Update[M] { return u.Assign(AssignDefault(c)) }
+func (u Update[M]) SetDefault(c ColumnOf[M]) Update[M] {
+	return u.next(u.c.assign(assignNode(c.column().name, ast.Default)))
+}
 
 // Increment is column = column + by.
 func (u Update[M]) Increment[V any](c interface {
 	Assignable[M, V]
 	Numeric
 }, by V) Update[M] {
-	return u.Assign(Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: &ast.Binary{Op: "+", L: c.node(), R: param(by), P: ast.PrecAdd}}})
+	return u.next(u.c.assign(assignArith(c, c.column().name, "+", by)))
 }
 
 // Decrement is column = column - by.
@@ -134,24 +185,28 @@ func (u Update[M]) Decrement[V any](c interface {
 	Assignable[M, V]
 	Numeric
 }, by V) Update[M] {
-	return u.Assign(Assignment[M]{a: ast.Assignment{Column: c.column().name, Value: &ast.Binary{Op: "-", L: c.node(), R: param(by), P: ast.PrecAdd}}})
+	return u.next(u.c.assign(assignArith(c, c.column().name, "-", by)))
 }
 
 // From adds UPDATE ... FROM sources.
-func (u Update[M]) From(srcs ...Source) Update[M] {
-	u = u.clone()
+func (u Update[M]) From(srcs ...Source) Update[M] { return u.next(u.c.from(srcs)) }
+
+func (c *updateCore) from(srcs []Source) *updateCore {
+	c = c.clone()
 	for _, s := range srcs {
-		u.st.From = append(slices.Clip(u.st.From), s.sourceNode())
+		c.st.From = append(slices.Clip(c.st.From), s.sourceNode())
 	}
-	return u
+	return c
 }
 
 // Where adds conditions (ANDed). Empty conditions are ignored.
-func (u Update[M]) Where(conds ...Typed[bool]) Update[M] {
-	c := whereAnd(u.st.Where, conds)
-	u = u.clone()
-	u.st.Where = c
-	return u
+func (u Update[M]) Where(conds ...Typed[bool]) Update[M] { return u.next(u.c.where(conds)) }
+
+func (c *updateCore) where(conds []Typed[bool]) *updateCore {
+	w := whereAnd(c.st.Where, conds)
+	c = c.clone()
+	c.st.Where = w
+	return c
 }
 
 // WhereIf adds conditions only when ok is true. If no condition remains,
@@ -160,84 +215,98 @@ func (u Update[M]) WhereIf(ok bool, conds ...Typed[bool]) Update[M] {
 	if !ok {
 		return u
 	}
-	return u.Where(conds...)
+	return u.next(u.c.where(conds))
 }
 
 // With adds common table expressions.
-func (u Update[M]) With(ctes ...*CTE) Update[M] {
-	u = u.clone()
-	u.st.With = addCTEs(u.st.With, ctes)
-	return u
+func (u Update[M]) With(ctes ...*CTE) Update[M] { return u.next(u.c.with(ctes)) }
+
+func (c *updateCore) with(ctes []*CTE) *updateCore {
+	c = c.clone()
+	c.st.With = addCTEs(c.st.With, ctes)
+	return c
 }
 
 // AllowFullTable permits an UPDATE without WHERE.
 func (u Update[M]) AllowFullTable() Update[M] {
-	u.allowAll = true
-	return u
+	c := u.c.clone()
+	c.allowAll = true
+	return u.next(c)
 }
 
-func (u Update[M]) render(returning []ast.SelectItem) ast.Node {
-	if u.err != nil {
-		return ast.ErrNode{Err: u.err}
+func (c *updateCore) render(returning []ast.SelectItem) ast.Node {
+	if c.err != nil {
+		return ast.ErrNode{Err: c.err}
 	}
-	if u.st.Where == nil && !u.allowAll {
+	if c.st.Where == nil && !c.allowAll {
 		return ast.ErrNode{Err: ErrNoWhere}
 	}
-	st := *u.st
+	st := c.st
 	st.Returning = returning
 	return &st
 }
 
-func (u Update[M]) stmtNode() ast.Node { return u.render(nil) }
+func (u Update[M]) stmtNode() ast.Node { return u.c.render(nil) }
 
 // Build renders the statement.
-func (u Update[M]) Build() (string, []any, error) { return ast.Render(u.render(nil)) }
+func (u Update[M]) Build() (string, []any, error) { return ast.Render(u.c.render(nil)) }
 
 // Exec executes the statement.
 func (u Update[M]) Exec(ctx context.Context, db DB) (pgconn.CommandTag, error) {
-	return execNode(ctx, db, u.render(nil))
+	return execNode(ctx, db, u.c.render(nil))
 }
 
 // Returning adds RETURNING of every column, scanning into M.
 func (u Update[M]) Returning() Returning[M] {
-	return newReturning([]FieldSet[M]{u.t.self()}, func(items []ast.SelectItem) ast.Node { return u.render(items) })
+	return newReturning([]FieldSet[M]{u.t.self()}, u.c.render)
 }
 
 // ReturningInto adds RETURNING with an explicit projection.
 func (u Update[M]) ReturningInto[R any](ps ...Projection[R]) Returning[R] {
-	return newReturning(ps, func(items []ast.SelectItem) ast.Node { return u.render(items) })
+	return newReturning(ps, u.c.render)
 }
 
 // ---- DELETE ----
 
 // Delete is an immutable DELETE builder for a table with model M.
 type Delete[M any] struct {
-	t        *Table[M]
-	st       *ast.Delete
+	t *Table[M]
+	c *deleteCore
+}
+
+// deleteCore is the model independent state of a Delete; it is never
+// modified after being returned.
+type deleteCore struct {
+	st       ast.Delete
 	allowAll bool
 }
 
-func (d Delete[M]) clone() Delete[M] {
-	st := *d.st
-	d.st = &st
-	return d
+func (d Delete[M]) next(c *deleteCore) Delete[M] { return Delete[M]{t: d.t, c: c} }
+
+func (c *deleteCore) clone() *deleteCore {
+	cp := *c
+	return &cp
 }
 
 // Using adds DELETE ... USING sources.
-func (d Delete[M]) Using(srcs ...Source) Delete[M] {
-	d = d.clone()
+func (d Delete[M]) Using(srcs ...Source) Delete[M] { return d.next(d.c.using(srcs)) }
+
+func (c *deleteCore) using(srcs []Source) *deleteCore {
+	c = c.clone()
 	for _, s := range srcs {
-		d.st.Using = append(slices.Clip(d.st.Using), s.sourceNode())
+		c.st.Using = append(slices.Clip(c.st.Using), s.sourceNode())
 	}
-	return d
+	return c
 }
 
 // Where adds conditions (ANDed). Empty conditions are ignored.
-func (d Delete[M]) Where(conds ...Typed[bool]) Delete[M] {
-	c := whereAnd(d.st.Where, conds)
-	d = d.clone()
-	d.st.Where = c
-	return d
+func (d Delete[M]) Where(conds ...Typed[bool]) Delete[M] { return d.next(d.c.where(conds)) }
+
+func (c *deleteCore) where(conds []Typed[bool]) *deleteCore {
+	w := whereAnd(c.st.Where, conds)
+	c = c.clone()
+	c.st.Where = w
+	return c
 }
 
 // WhereIf adds conditions only when ok is true. If no condition remains,
@@ -246,49 +315,52 @@ func (d Delete[M]) WhereIf(ok bool, conds ...Typed[bool]) Delete[M] {
 	if !ok {
 		return d
 	}
-	return d.Where(conds...)
+	return d.next(d.c.where(conds))
 }
 
 // With adds common table expressions.
-func (d Delete[M]) With(ctes ...*CTE) Delete[M] {
-	d = d.clone()
-	d.st.With = addCTEs(d.st.With, ctes)
-	return d
+func (d Delete[M]) With(ctes ...*CTE) Delete[M] { return d.next(d.c.with(ctes)) }
+
+func (c *deleteCore) with(ctes []*CTE) *deleteCore {
+	c = c.clone()
+	c.st.With = addCTEs(c.st.With, ctes)
+	return c
 }
 
 // AllowFullTable permits a DELETE without WHERE.
 func (d Delete[M]) AllowFullTable() Delete[M] {
-	d.allowAll = true
-	return d
+	c := d.c.clone()
+	c.allowAll = true
+	return d.next(c)
 }
 
-func (d Delete[M]) render(returning []ast.SelectItem) ast.Node {
-	if d.st.Where == nil && !d.allowAll {
+func (c *deleteCore) render(returning []ast.SelectItem) ast.Node {
+	if c.st.Where == nil && !c.allowAll {
 		return ast.ErrNode{Err: ErrNoWhere}
 	}
-	st := *d.st
+	st := c.st
 	st.Returning = returning
 	return &st
 }
 
-func (d Delete[M]) stmtNode() ast.Node { return d.render(nil) }
+func (d Delete[M]) stmtNode() ast.Node { return d.c.render(nil) }
 
 // Build renders the statement.
-func (d Delete[M]) Build() (string, []any, error) { return ast.Render(d.render(nil)) }
+func (d Delete[M]) Build() (string, []any, error) { return ast.Render(d.c.render(nil)) }
 
 // Exec executes the statement.
 func (d Delete[M]) Exec(ctx context.Context, db DB) (pgconn.CommandTag, error) {
-	return execNode(ctx, db, d.render(nil))
+	return execNode(ctx, db, d.c.render(nil))
 }
 
 // Returning adds RETURNING of every column, scanning into M.
 func (d Delete[M]) Returning() Returning[M] {
-	return newReturning([]FieldSet[M]{d.t.self()}, func(items []ast.SelectItem) ast.Node { return d.render(items) })
+	return newReturning([]FieldSet[M]{d.t.self()}, d.c.render)
 }
 
 // ReturningInto adds RETURNING with an explicit projection.
 func (d Delete[M]) ReturningInto[R any](ps ...Projection[R]) Returning[R] {
-	return newReturning(ps, func(items []ast.SelectItem) ast.Node { return d.render(items) })
+	return newReturning(ps, d.c.render)
 }
 
 // ---- INSERT ----
@@ -297,115 +369,160 @@ func (d Delete[M]) ReturningInto[R any](ps ...Projection[R]) Returning[R] {
 // supplied either column by column for a single row (Set, SetExpr, ...),
 // from models (Columns + Values), or from a query (FromQuery).
 type Insert[M any] struct {
-	t      *Table[M]
-	st     *ast.Insert
-	single bool
-	models bool
-	cols   []ColumnOf[M]
-	err    error
+	t    *Table[M]
+	c    *insertCore
+	cols []ColumnOf[M] // set by Columns; read by Values
 }
 
-func (in Insert[M]) clone() Insert[M] {
-	st := *in.st
-	in.st = &st
-	return in
+// insertCore is the model independent state of an Insert; it is never
+// modified after being returned.
+type insertCore struct {
+	st      ast.Insert
+	single  bool
+	models  bool
+	hasCols bool
+	nCols   int
+	err     error
 }
 
-func (in Insert[M]) fail(err error) Insert[M] {
-	if in.err == nil {
-		in.err = err
+func (in Insert[M]) next(c *insertCore) Insert[M] { return Insert[M]{t: in.t, c: c, cols: in.cols} }
+
+func (c *insertCore) clone() *insertCore {
+	cp := *c
+	return &cp
+}
+
+func (c *insertCore) fail(err error) *insertCore {
+	if c.err != nil {
+		return c
 	}
-	return in
+	cp := c.clone()
+	cp.err = err
+	return cp
 }
 
-func (in Insert[M]) add(a Assignment[M]) Insert[M] {
+func (c *insertCore) add(a assignment) *insertCore {
 	if a.err != nil {
-		return in.fail(a.err)
+		return c.fail(a.err)
 	}
-	if in.models || in.st.Query != nil {
-		return in.fail(errors.New("sqlcx: Set cannot be combined with Values or FromQuery"))
+	if c.models || c.st.Query != nil {
+		return c.fail(errors.New("sqlcx: Set cannot be combined with Values or FromQuery"))
 	}
-	for _, c := range in.st.Columns {
-		if c == a.a.Column {
-			return in.fail(fmt.Errorf("sqlcx: column %s inserted more than once", c))
+	for _, col := range c.st.Columns {
+		if col == a.a.Column {
+			return c.fail(fmt.Errorf("sqlcx: column %s inserted more than once", col))
 		}
 	}
-	in = in.clone()
-	in.single = true
-	in.st.Columns = append(slices.Clip(in.st.Columns), a.a.Column)
+	c = c.clone()
+	c.single = true
+	c.st.Columns = append(slices.Clip(c.st.Columns), a.a.Column)
 	var row []ast.Node
-	if len(in.st.Rows) == 1 {
-		row = slices.Clip(in.st.Rows[0])
+	if len(c.st.Rows) == 1 {
+		row = slices.Clip(c.st.Rows[0])
 	}
-	in.st.Rows = [][]ast.Node{append(row, a.a.Value)}
-	return in
+	c.st.Rows = [][]ast.Node{append(row, a.a.Value)}
+	return c
 }
 
 // Set inserts a non-NULL value into the column (single-row insert).
-func (in Insert[M]) Set[V any](c Assignable[M, V], v V) Insert[M] { return in.add(Assign(c, v)) }
+func (in Insert[M]) Set[V any](c Assignable[M, V], v V) Insert[M] {
+	return in.next(in.c.add(assignNode(c.column().name, param(v))))
+}
 
 // SetExpr inserts an expression (single-row insert).
 func (in Insert[M]) SetExpr[V any](c Assignable[M, V], e Typed[V]) Insert[M] {
-	return in.add(AssignExpr(c, e))
+	return in.next(in.c.add(assignExpr(c.column().name, e)))
 }
 
 // SetNull inserts NULL into a nullable column (single-row insert).
-func (in Insert[M]) SetNull(c NullableColumn[M]) Insert[M] { return in.add(AssignNull(c)) }
+func (in Insert[M]) SetNull(c NullableColumn[M]) Insert[M] {
+	return in.next(in.c.add(assignNode(c.column().name, ast.Null)))
+}
 
 // SetField inserts a value of the model field type (single-row insert).
 func (in Insert[M]) SetField[T any](c FieldColumn[M, T], v T) Insert[M] {
-	return in.add(AssignField(c, v))
+	return in.next(in.c.add(assignNode(c.column().name, param(v))))
 }
 
 // SetDefault inserts DEFAULT (single-row insert).
-func (in Insert[M]) SetDefault(c ColumnOf[M]) Insert[M] { return in.add(AssignDefault(c)) }
+func (in Insert[M]) SetDefault(c ColumnOf[M]) Insert[M] {
+	return in.next(in.c.add(assignNode(c.column().name, ast.Default)))
+}
+
+// columnNames returns the names of cols.
+func columnNames[M any](cols []ColumnOf[M]) []string {
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.column().name
+	}
+	return names
+}
 
 // Columns selects the columns written by Values and FromQuery. Columns not
 // listed receive their defaults.
 func (in Insert[M]) Columns(cols ...ColumnOf[M]) Insert[M] {
-	if in.single {
-		return in.fail(errors.New("sqlcx: Columns cannot be combined with Set"))
+	cols = slices.Clone(cols)
+	c := in.c.columns(columnNames(cols), cols != nil)
+	if c.err != nil {
+		return in.next(c)
 	}
-	if in.cols != nil {
-		return in.fail(errors.New("sqlcx: Columns called more than once"))
+	return Insert[M]{t: in.t, c: c, cols: cols}
+}
+
+func (c *insertCore) columns(names []string, present bool) *insertCore {
+	if c.single {
+		return c.fail(errors.New("sqlcx: Columns cannot be combined with Set"))
 	}
-	in = in.clone()
-	in.cols = slices.Clone(cols)
-	in.st.Columns = make([]string, len(cols))
+	if c.hasCols {
+		return c.fail(errors.New("sqlcx: Columns called more than once"))
+	}
+	c = c.clone()
+	c.hasCols = present
+	c.nCols = len(names)
+	c.st.Columns = names
 	seen := map[string]bool{}
-	for i, c := range cols {
-		name := c.column().name
+	for _, name := range names {
 		if seen[name] {
-			return in.fail(fmt.Errorf("sqlcx: column %s listed more than once", name))
+			return c.fail(fmt.Errorf("sqlcx: column %s listed more than once", name))
 		}
 		seen[name] = true
-		in.st.Columns[i] = name
 	}
-	return in
+	return c
 }
 
 // Values appends one row per model, reading the fields of the selected
 // Columns (multi-row insert). Field values are bound as-is, so an invalid
 // pgtype value or a nil pointer stores NULL.
 func (in Insert[M]) Values(ms ...M) Insert[M] {
-	if in.cols == nil {
-		return in.fail(errors.New("sqlcx: Values requires Columns"))
+	if err := in.c.valuesErr(); err != nil {
+		return in.next(in.c.fail(err))
 	}
-	if in.st.Query != nil {
-		return in.fail(errors.New("sqlcx: Values cannot be combined with FromQuery"))
-	}
-	in = in.clone()
-	in.models = true
-	rows := slices.Clip(in.st.Rows)
+	rows := make([][]ast.Node, len(ms))
 	for i := range ms {
 		row := make([]ast.Node, len(in.cols))
 		for j, c := range in.cols {
 			row[j] = param(c.fieldValue(&ms[i]))
 		}
-		rows = append(rows, row)
+		rows[i] = row
 	}
-	in.st.Rows = rows
-	return in
+	return in.next(in.c.appendRows(rows))
+}
+
+func (c *insertCore) valuesErr() error {
+	if !c.hasCols {
+		return errors.New("sqlcx: Values requires Columns")
+	}
+	if c.st.Query != nil {
+		return errors.New("sqlcx: Values cannot be combined with FromQuery")
+	}
+	return nil
+}
+
+func (c *insertCore) appendRows(rows [][]ast.Node) *insertCore {
+	c = c.clone()
+	c.models = true
+	c.st.Rows = append(slices.Clip(c.st.Rows), rows...)
+	return c
 }
 
 // FromQuery inserts the rows of q (INSERT INTO t (columns) SELECT ...). The
@@ -414,101 +531,117 @@ func (in Insert[M]) FromQuery(q interface {
 	Subquery
 	outputColumns() int
 }) Insert[M] {
-	if in.cols == nil {
-		return in.fail(errors.New("sqlcx: FromQuery requires Columns"))
+	return in.next(in.c.fromQuery(q))
+}
+
+func (c *insertCore) fromQuery(q interface {
+	Subquery
+	outputColumns() int
+}) *insertCore {
+	if !c.hasCols {
+		return c.fail(errors.New("sqlcx: FromQuery requires Columns"))
 	}
-	if in.models {
-		return in.fail(errors.New("sqlcx: FromQuery cannot be combined with Values"))
+	if c.models {
+		return c.fail(errors.New("sqlcx: FromQuery cannot be combined with Values"))
 	}
-	if n := q.outputColumns(); n != len(in.cols) {
-		return in.fail(fmt.Errorf("sqlcx: INSERT lists %d columns but the query returns %d", len(in.cols), n))
+	if n := q.outputColumns(); n != c.nCols {
+		return c.fail(fmt.Errorf("sqlcx: INSERT lists %d columns but the query returns %d", c.nCols, n))
 	}
-	in = in.clone()
-	in.st.Query = q.stmtNode()
-	return in
+	c = c.clone()
+	c.st.Query = q.stmtNode()
+	return c
 }
 
 // With adds common table expressions.
-func (in Insert[M]) With(ctes ...*CTE) Insert[M] {
-	in = in.clone()
-	in.st.With = addCTEs(in.st.With, ctes)
-	return in
+func (in Insert[M]) With(ctes ...*CTE) Insert[M] { return in.next(in.c.with(ctes)) }
+
+func (c *insertCore) with(ctes []*CTE) *insertCore {
+	c = c.clone()
+	c.st.With = addCTEs(c.st.With, ctes)
+	return c
 }
 
 // OnConflict starts an ON CONFLICT (columns) clause.
 func (in Insert[M]) OnConflict(cols ...ColumnOf[M]) Conflict[M] {
-	names := make([]string, len(cols))
-	for i, c := range cols {
-		names[i] = c.column().name
-	}
-	return Conflict[M]{in: in, oc: ast.OnConflict{Columns: names}}
+	return Conflict[M]{in: in, oc: &ast.OnConflict{Columns: columnNames(cols)}}
 }
 
 // OnConflictConstraint starts an ON CONFLICT ON CONSTRAINT name clause.
 func (in Insert[M]) OnConflictConstraint(name string) Conflict[M] {
-	c := Conflict[M]{in: in, oc: ast.OnConflict{Constraint: name}}
 	if err := ast.ValidateAlias(name); err != nil {
-		c.in = c.in.fail(err)
+		in = in.next(in.c.fail(err))
 	}
-	return c
+	return Conflict[M]{in: in, oc: &ast.OnConflict{Constraint: name}}
 }
 
 // OnConflictDoNothing adds ON CONFLICT DO NOTHING without a target.
 func (in Insert[M]) OnConflictDoNothing() Insert[M] {
-	in = in.clone()
-	in.st.OnConflict = &ast.OnConflict{DoNothing: true}
-	return in
+	return in.next(in.c.onConflict(&ast.OnConflict{DoNothing: true}))
+}
+
+func (c *insertCore) onConflict(oc *ast.OnConflict) *insertCore {
+	c = c.clone()
+	c.st.OnConflict = oc
+	return c
 }
 
 // Conflict configures an ON CONFLICT clause.
 type Conflict[M any] struct {
 	in Insert[M]
-	oc ast.OnConflict
+	oc *ast.OnConflict // never modified after being stored
 }
 
 // Where sets the conflict target predicate (for partial unique indexes).
 func (c Conflict[M]) Where(conds ...Typed[bool]) Conflict[M] {
-	c.oc.TargetWhere = whereAnd(c.oc.TargetWhere, conds)
+	c.oc = conflictWhere(c.oc, conds)
 	return c
 }
 
+func conflictWhere(oc *ast.OnConflict, conds []Typed[bool]) *ast.OnConflict {
+	cp := *oc
+	cp.TargetWhere = whereAnd(cp.TargetWhere, conds)
+	return &cp
+}
+
 // DoNothing finishes the clause with DO NOTHING.
-func (c Conflict[M]) DoNothing() Insert[M] {
-	oc := c.oc
-	oc.DoNothing = true
-	in := c.in.clone()
-	in.st.OnConflict = &oc
-	return in
+func (c Conflict[M]) DoNothing() Insert[M] { return c.in.next(c.in.c.doNothing(c.oc)) }
+
+func (c *insertCore) doNothing(oc *ast.OnConflict) *insertCore {
+	cp := *oc
+	cp.DoNothing = true
+	return c.onConflict(&cp)
 }
 
 // DoUpdate finishes the clause with DO UPDATE SET assignments (an upsert).
 // Use AssignExcluded to copy the proposed values.
 func (c Conflict[M]) DoUpdate(as ...Assignment[M]) Upsert[M] {
-	oc := c.oc
-	in := c.in
+	return Upsert[M]{c.in.next(c.in.c.doUpdate(c.oc, assignmentsOf(as)))}
+}
+
+func (c *insertCore) doUpdate(oc *ast.OnConflict, as []assignment) *insertCore {
+	set := *oc
 	for _, a := range as {
 		if a.err != nil {
-			in = in.fail(a.err)
+			c = c.fail(a.err)
 			continue
 		}
-		if err := checkDuplicate(oc.Set, a.a.Column); err != nil {
-			in = in.fail(err)
+		if err := checkDuplicate(set.Set, a.a.Column); err != nil {
+			c = c.fail(err)
 			continue
 		}
-		oc.Set = append(slices.Clip(oc.Set), a.a)
+		set.Set = append(slices.Clip(set.Set), a.a)
 	}
-	in = in.clone()
-	in.st.OnConflict = &oc
-	return Upsert[M]{in}
+	return c.onConflict(&set)
 }
 
 // DoUpdateExcluded is DoUpdate assigning EXCLUDED values to cols.
 func (c Conflict[M]) DoUpdateExcluded(cols ...ColumnOf[M]) Upsert[M] {
-	as := make([]Assignment[M], len(cols))
-	for i, col := range cols {
-		as[i] = AssignExcluded(col)
+	names := columnNames(cols)
+	as := make([]assignment, len(names))
+	for i, name := range names {
+		as[i] = assignExcluded(name)
 	}
-	return c.DoUpdate(as...)
+	return Upsert[M]{c.in.next(c.in.c.doUpdate(c.oc, as))}
 }
 
 // Upsert is an INSERT with ON CONFLICT DO UPDATE.
@@ -517,43 +650,45 @@ type Upsert[M any] struct{ Insert[M] }
 // Where adds the DO UPDATE ... WHERE condition: rows not matching it are
 // left unchanged.
 func (u Upsert[M]) Where(conds ...Typed[bool]) Upsert[M] {
-	in := u.Insert.clone()
-	oc := *in.st.OnConflict
-	oc.Where = whereAnd(oc.Where, conds)
-	in.st.OnConflict = &oc
-	return Upsert[M]{in}
+	return Upsert[M]{u.next(u.c.upsertWhere(conds))}
 }
 
-func (in Insert[M]) render(returning []ast.SelectItem) ast.Node {
-	if in.err != nil {
-		return ast.ErrNode{Err: in.err}
+func (c *insertCore) upsertWhere(conds []Typed[bool]) *insertCore {
+	oc := *c.st.OnConflict
+	oc.Where = whereAnd(oc.Where, conds)
+	return c.onConflict(&oc)
+}
+
+func (c *insertCore) render(returning []ast.SelectItem) ast.Node {
+	if c.err != nil {
+		return ast.ErrNode{Err: c.err}
 	}
-	st := *in.st
-	if in.cols != nil && !in.models && st.Query == nil {
+	st := c.st
+	if c.hasCols && !c.models && st.Query == nil {
 		return ast.ErrNode{Err: errors.New("sqlcx: Columns requires Values or FromQuery")}
 	}
 	st.Returning = returning
 	return &st
 }
 
-func (in Insert[M]) stmtNode() ast.Node { return in.render(nil) }
+func (in Insert[M]) stmtNode() ast.Node { return in.c.render(nil) }
 
 // Build renders the statement.
-func (in Insert[M]) Build() (string, []any, error) { return ast.Render(in.render(nil)) }
+func (in Insert[M]) Build() (string, []any, error) { return ast.Render(in.c.render(nil)) }
 
 // Exec executes the statement.
 func (in Insert[M]) Exec(ctx context.Context, db DB) (pgconn.CommandTag, error) {
-	return execNode(ctx, db, in.render(nil))
+	return execNode(ctx, db, in.c.render(nil))
 }
 
 // Returning adds RETURNING of every column, scanning into M.
 func (in Insert[M]) Returning() Returning[M] {
-	return newReturning([]FieldSet[M]{in.t.self()}, func(items []ast.SelectItem) ast.Node { return in.render(items) })
+	return newReturning([]FieldSet[M]{in.t.self()}, in.c.render)
 }
 
 // ReturningInto adds RETURNING with an explicit projection.
 func (in Insert[M]) ReturningInto[R any](ps ...Projection[R]) Returning[R] {
-	return newReturning(ps, func(items []ast.SelectItem) ast.Node { return in.render(items) })
+	return newReturning(ps, in.c.render)
 }
 
 // ---- RETURNING ----

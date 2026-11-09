@@ -273,9 +273,8 @@ func (t *Table[M]) TableAlias() string { return t.ref.Alias }
 // Query starts a SELECT of every column, scanning into M.
 func (t *Table[M]) Query() Select[M] {
 	return Select[M]{
-		st:      &ast.Select{From: []ast.Node{t.ref}},
-		proj:    []Projection[M]{t.self()},
-		sources: []*relation{t.model.rel},
+		c:    &selectCore{st: ast.Select{From: []ast.Node{t.ref}}, sources: []*relation{t.model.rel}},
+		proj: []Projection[M]{t.self()},
 	}
 }
 
@@ -286,13 +285,19 @@ func (m *model[M]) self() FieldSet[M] {
 }
 
 // Update starts an UPDATE of the table.
-func (t *Table[M]) Update() Update[M] { return Update[M]{t: t, st: &ast.Update{Table: t.ref}} }
+func (t *Table[M]) Update() Update[M] {
+	return Update[M]{t: t, c: &updateCore{st: ast.Update{Table: t.ref}}}
+}
 
 // Insert starts an INSERT into the table.
-func (t *Table[M]) Insert() Insert[M] { return Insert[M]{t: t, st: &ast.Insert{Table: t.ref}} }
+func (t *Table[M]) Insert() Insert[M] {
+	return Insert[M]{t: t, c: &insertCore{st: ast.Insert{Table: t.ref}}}
+}
 
 // Delete starts a DELETE from the table.
-func (t *Table[M]) Delete() Delete[M] { return Delete[M]{t: t, st: &ast.Delete{Table: t.ref}} }
+func (t *Table[M]) Delete() Delete[M] {
+	return Delete[M]{t: t, c: &deleteCore{st: ast.Delete{Table: t.ref}}}
+}
 
 // QueryView describes the result set of a sqlc query used as a dynamic
 // source: SELECT ... FROM (<sqlc query>) AS alias. Rows scan into the
@@ -348,14 +353,10 @@ func (v *QueryView[M]) Bind(args ...any) BoundView {
 // ordered like the original query until OrderBy is called.
 func (v *QueryView[M]) Select(args ...any) Select[M] {
 	b := v.Bind(args...)
-	st := &ast.Select{From: []ast.Node{b.node}}
+	c := &selectCore{st: ast.Select{From: []ast.Node{b.node}}, sources: []*relation{v.rel}}
 	for _, o := range v.defaultOrder {
-		st.OrderBy = append(st.OrderBy, ast.OrderItem{X: &ast.Column{Q: v.rel.q, Name: o.Column}, Desc: o.Desc, Nulls: o.Nulls})
+		c.st.OrderBy = append(c.st.OrderBy, ast.OrderItem{X: &ast.Column{Q: v.rel.q, Name: o.Column}, Desc: o.Desc, Nulls: o.Nulls})
 	}
-	return Select[M]{
-		st:           st,
-		proj:         []Projection[M]{v.self()},
-		sources:      []*relation{v.rel},
-		defaultOrder: len(st.OrderBy) > 0,
-	}
+	c.defaultOrder = len(c.st.OrderBy) > 0
+	return Select[M]{c: c, proj: []Projection[M]{v.self()}}
 }

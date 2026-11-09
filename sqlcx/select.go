@@ -16,9 +16,22 @@ import (
 // Select is an immutable SELECT builder producing rows of type R. Every
 // method returns a modified copy; a Select can be shared between goroutines
 // and extended independently.
+//
+// Select is a thin typed wrapper: every clause lives in the non-generic
+// selectCore and only the projection depends on R. Generic methods are
+// instantiated once per row type (and stenciled per struct shape), so
+// keeping their bodies to a single forwarding call keeps binaries small for
+// schemas with many tables.
 type Select[R any] struct {
-	st           *ast.Select
-	proj         []Projection[R]
+	c    *selectCore
+	proj []Projection[R]
+}
+
+// selectCore is the row-type independent state of a Select. A core is never
+// modified after it has been returned to a caller; every builder step
+// works on a copy.
+type selectCore struct {
+	st           ast.Select
 	sources      []*relation
 	orderKeys    []*columnKey
 	limit        *int64
@@ -38,46 +51,49 @@ type Subquery interface {
 // SelectFields starts a SELECT with an explicit projection and no FROM
 // clause; add one with From.
 func SelectFields[R any](ps ...Projection[R]) Select[R] {
-	return Select[R]{st: &ast.Select{}, proj: slices.Clone(ps)}
+	return Select[R]{c: &selectCore{}, proj: slices.Clone(ps)}
 }
 
-func (q Select[R]) clone() Select[R] {
-	st := *q.st
-	q.st = &st
-	return q
+// next returns q with core c.
+func (q Select[R]) next(c *selectCore) Select[R] { return Select[R]{c: c, proj: q.proj} }
+
+func (c *selectCore) clone() *selectCore {
+	cp := *c
+	return &cp
 }
 
-func (q Select[R]) fail(err error) Select[R] {
-	if q.err == nil {
-		q.err = err
+func (c *selectCore) fail(err error) *selectCore {
+	if c.err != nil {
+		return c
 	}
-	return q
+	cp := c.clone()
+	cp.err = err
+	return cp
 }
 
-func (q Select[R]) stmtNode() ast.Node {
-	if q.err != nil {
-		return ast.ErrNode{Err: q.err}
-	}
-	return q.render()
-}
+func (q Select[R]) stmtNode() ast.Node { return q.render() }
 
 // From adds FROM items.
-func (q Select[R]) From(srcs ...Source) Select[R] {
-	q = q.clone()
+func (q Select[R]) From(srcs ...Source) Select[R] { return q.next(q.c.from(srcs)) }
+
+func (c *selectCore) from(srcs []Source) *selectCore {
+	c = c.clone()
 	for _, s := range srcs {
-		q.st.From = append(slices.Clip(q.st.From), s.sourceNode())
-		q.sources = append(slices.Clip(q.sources), s.sourceRel())
+		c.st.From = append(slices.Clip(c.st.From), s.sourceNode())
+		c.sources = append(slices.Clip(c.sources), s.sourceRel())
 	}
-	return q
+	return c
 }
 
 // Where adds conditions, ANDed with existing ones. Empty conditions are
 // ignored.
-func (q Select[R]) Where(conds ...Typed[bool]) Select[R] {
-	c := whereAnd(q.st.Where, conds)
-	q = q.clone()
-	q.st.Where = c
-	return q
+func (q Select[R]) Where(conds ...Typed[bool]) Select[R] { return q.next(q.c.where(conds)) }
+
+func (c *selectCore) where(conds []Typed[bool]) *selectCore {
+	w := whereAnd(c.st.Where, conds)
+	c = c.clone()
+	c.st.Where = w
+	return c
 }
 
 // WhereIf adds conditions only when ok is true.
@@ -85,7 +101,7 @@ func (q Select[R]) WhereIf(ok bool, conds ...Typed[bool]) Select[R] {
 	if !ok {
 		return q
 	}
-	return q.Where(conds...)
+	return q.next(q.c.where(conds))
 }
 
 func whereAnd(existing ast.Node, conds []Typed[bool]) ast.Node {
@@ -97,98 +113,107 @@ func whereAnd(existing ast.Node, conds []Typed[bool]) ast.Node {
 	return And(all...).n
 }
 
-func (q Select[R]) join(kind int, src Source, on []Typed[bool]) Select[R] {
-	q = q.clone()
+func (c *selectCore) join(kind int, src Source, on []Typed[bool]) *selectCore {
 	j := ast.Join{Kind: kind, Source: src.sourceNode()}
 	if kind != ast.JoinCross {
 		j.On = And(on...).n
 		if j.On == nil {
-			return q.fail(errors.New("sqlcx: JOIN requires at least one non-empty ON condition"))
+			return c.fail(errors.New("sqlcx: JOIN requires at least one non-empty ON condition"))
 		}
 	}
-	q.st.Joins = append(slices.Clip(q.st.Joins), j)
-	q.sources = append(slices.Clip(q.sources), src.sourceRel())
-	return q
+	c = c.clone()
+	c.st.Joins = append(slices.Clip(c.st.Joins), j)
+	c.sources = append(slices.Clip(c.sources), src.sourceRel())
+	return c
 }
 
 // Join adds INNER JOIN src ON conds (ANDed).
 func (q Select[R]) Join(src Source, on ...Typed[bool]) Select[R] {
-	return q.join(ast.JoinInner, src, on)
+	return q.next(q.c.join(ast.JoinInner, src, on))
 }
 
 // LeftJoin adds LEFT JOIN src ON conds. Columns of src are NULL for
 // unmatched rows: bind them with BindNull or EmbedNull.
 func (q Select[R]) LeftJoin(src Source, on ...Typed[bool]) Select[R] {
-	return q.join(ast.JoinLeft, src, on)
+	return q.next(q.c.join(ast.JoinLeft, src, on))
 }
 
 // RightJoin adds RIGHT JOIN src ON conds.
 func (q Select[R]) RightJoin(src Source, on ...Typed[bool]) Select[R] {
-	return q.join(ast.JoinRight, src, on)
+	return q.next(q.c.join(ast.JoinRight, src, on))
 }
 
 // FullJoin adds FULL JOIN src ON conds.
 func (q Select[R]) FullJoin(src Source, on ...Typed[bool]) Select[R] {
-	return q.join(ast.JoinFull, src, on)
+	return q.next(q.c.join(ast.JoinFull, src, on))
 }
 
 // CrossJoin adds CROSS JOIN src.
-func (q Select[R]) CrossJoin(src Source) Select[R] { return q.join(ast.JoinCross, src, nil) }
+func (q Select[R]) CrossJoin(src Source) Select[R] {
+	return q.next(q.c.join(ast.JoinCross, src, nil))
+}
 
 // With adds common table expressions.
-func (q Select[R]) With(ctes ...*CTE) Select[R] {
-	q = q.clone()
-	q.st.With = addCTEs(q.st.With, ctes)
-	return q
+func (q Select[R]) With(ctes ...*CTE) Select[R] { return q.next(q.c.with(ctes)) }
+
+func (c *selectCore) with(ctes []*CTE) *selectCore {
+	c = c.clone()
+	c.st.With = addCTEs(c.st.With, ctes)
+	return c
 }
 
 // Distinct sets SELECT DISTINCT.
-func (q Select[R]) Distinct() Select[R] {
-	q = q.clone()
-	q.st.Distinct = true
-	q.st.DistinctOn = nil
-	return q
-}
+func (q Select[R]) Distinct() Select[R] { return q.next(q.c.distinct(true, nil)) }
 
 // DistinctOn sets SELECT DISTINCT ON (es...). PostgreSQL requires the
 // leading ORDER BY terms to match.
 func (q Select[R]) DistinctOn(es ...Expr) Select[R] {
-	q = q.clone()
-	q.st.Distinct = false
-	q.st.DistinctOn = nodes(es)
-	return q
+	return q.next(q.c.distinct(false, nodes(es)))
+}
+
+func (c *selectCore) distinct(all bool, on []ast.Node) *selectCore {
+	c = c.clone()
+	c.st.Distinct = all
+	c.st.DistinctOn = on
+	return c
 }
 
 // GroupBy adds GROUP BY expressions.
-func (q Select[R]) GroupBy(es ...Expr) Select[R] {
-	q = q.clone()
-	q.st.GroupBy = append(slices.Clip(q.st.GroupBy), nodes(es)...)
-	return q
+func (q Select[R]) GroupBy(es ...Expr) Select[R] { return q.next(q.c.groupBy(es)) }
+
+func (c *selectCore) groupBy(es []Expr) *selectCore {
+	c = c.clone()
+	c.st.GroupBy = append(slices.Clip(c.st.GroupBy), nodes(es)...)
+	return c
 }
 
 // Having adds HAVING conditions (ANDed).
-func (q Select[R]) Having(conds ...Typed[bool]) Select[R] {
-	c := whereAnd(q.st.Having, conds)
-	q = q.clone()
-	q.st.Having = c
-	return q
+func (q Select[R]) Having(conds ...Typed[bool]) Select[R] { return q.next(q.c.having(conds)) }
+
+func (c *selectCore) having(conds []Typed[bool]) *selectCore {
+	h := whereAnd(c.st.Having, conds)
+	c = c.clone()
+	c.st.Having = h
+	return c
 }
 
 // OrderBy appends ORDER BY terms. The default order of a sqlc query source
 // is replaced by the first call.
-func (q Select[R]) OrderBy(terms ...OrderTerm) Select[R] {
-	q = q.clone()
-	if q.defaultOrder {
-		q.st.OrderBy = nil
-		q.orderKeys = nil
-		q.defaultOrder = false
+func (q Select[R]) OrderBy(terms ...OrderTerm) Select[R] { return q.next(q.c.orderBy(terms)) }
+
+func (c *selectCore) orderBy(terms []OrderTerm) *selectCore {
+	c = c.clone()
+	if c.defaultOrder {
+		c.st.OrderBy = nil
+		c.orderKeys = nil
+		c.defaultOrder = false
 	}
-	if q.seek != nil {
-		return q.fail(errors.New("sqlcx: OrderBy cannot be combined with SeekAfter; the seek keys define the order"))
+	if c.seek != nil {
+		return c.fail(errors.New("sqlcx: OrderBy cannot be combined with SeekAfter; the seek keys define the order"))
 	}
-	q.st.OrderBy = append(slices.Clip(q.st.OrderBy), orderItems(terms)...)
-	q.orderKeys = append(slices.Clip(q.orderKeys), orderKeysOf(terms)...)
-	return q
+	c.st.OrderBy = append(slices.Clip(c.st.OrderBy), orderItems(terms)...)
+	c.orderKeys = append(slices.Clip(c.orderKeys), orderKeysOf(terms)...)
+	return c
 }
 
 // Integer is any built-in integer type, including named types such as
@@ -206,55 +231,80 @@ func toInt64[N Integer](n N) (int64, bool) {
 	return v, n < 0 || v >= 0
 }
 
-// Limit sets LIMIT n (bound as a parameter).
-func (q Select[R]) Limit[N Integer](n N) Select[R] {
+// intArg is an integer argument converted for the non-generic builder
+// cores. raw keeps the original value for error messages when it does not
+// fit in an int64.
+type intArg struct {
+	v   int64
+	ok  bool
+	raw any
+}
+
+// toIntArg is instantiated per integer type only, not per row type.
+func toIntArg[N Integer](n N) intArg {
 	v, ok := toInt64(n)
+	a := intArg{v: v, ok: ok}
 	if !ok {
-		return q.fail(fmt.Errorf("sqlcx: LIMIT %d overflows int64", n))
+		a.raw = n
 	}
-	if v < 0 {
-		return q.fail(fmt.Errorf("sqlcx: negative LIMIT %d", v))
+	return a
+}
+
+// Limit sets LIMIT n (bound as a parameter).
+func (q Select[R]) Limit[N Integer](n N) Select[R] { return q.next(q.c.setLimit(toIntArg(n))) }
+
+func (c *selectCore) setLimit(n intArg) *selectCore {
+	if !n.ok {
+		return c.fail(fmt.Errorf("sqlcx: LIMIT %d overflows int64", n.raw))
 	}
-	q = q.clone()
-	q.st.Limit = param(v)
-	q.limit = &v
-	return q
+	if n.v < 0 {
+		return c.fail(fmt.Errorf("sqlcx: negative LIMIT %d", n.v))
+	}
+	c = c.clone()
+	v := n.v
+	c.st.Limit = param(v)
+	c.limit = &v
+	return c
 }
 
 // Offset sets OFFSET n (bound as a parameter).
-func (q Select[R]) Offset[N Integer](n N) Select[R] {
-	v, ok := toInt64(n)
-	if !ok {
-		return q.fail(fmt.Errorf("sqlcx: OFFSET %d overflows int64", n))
+func (q Select[R]) Offset[N Integer](n N) Select[R] { return q.next(q.c.setOffset(toIntArg(n))) }
+
+func (c *selectCore) setOffset(n intArg) *selectCore {
+	if !n.ok {
+		return c.fail(fmt.Errorf("sqlcx: OFFSET %d overflows int64", n.raw))
 	}
-	if v < 0 {
-		return q.fail(fmt.Errorf("sqlcx: negative OFFSET %d", v))
+	if n.v < 0 {
+		return c.fail(fmt.Errorf("sqlcx: negative OFFSET %d", n.v))
 	}
-	q = q.clone()
-	q.st.Offset = param(v)
-	return q
+	c = c.clone()
+	c.st.Offset = param(n.v)
+	return c
 }
 
 // Page sets LIMIT size OFFSET (page-1)*size for 1-based page numbers;
 // pages below 1 are treated as page 1. page and size may be different
 // integer types.
 func (q Select[R]) Page[P, S Integer](page P, size S) Select[R] {
-	p, ok := toInt64(page)
-	if !ok {
-		return q.fail(fmt.Errorf("sqlcx: page %d overflows int64", page))
+	return q.next(q.c.page(toIntArg(page), toIntArg(size)))
+}
+
+func (c *selectCore) page(page, size intArg) *selectCore {
+	if !page.ok {
+		return c.fail(fmt.Errorf("sqlcx: page %d overflows int64", page.raw))
 	}
-	sz, ok := toInt64(size)
-	if !ok {
-		return q.fail(fmt.Errorf("sqlcx: page size %d overflows int64", size))
+	if !size.ok {
+		return c.fail(fmt.Errorf("sqlcx: page size %d overflows int64", size.raw))
 	}
+	p, sz := page.v, size.v
 	if sz < 0 {
-		return q.fail(fmt.Errorf("sqlcx: negative page size %d", sz))
+		return c.fail(fmt.Errorf("sqlcx: negative page size %d", sz))
 	}
 	p = max(p, 1)
 	if sz > 0 && p-1 > math.MaxInt64/sz {
-		return q.fail(fmt.Errorf("sqlcx: page %d of size %d overflows OFFSET", p, sz))
+		return c.fail(fmt.Errorf("sqlcx: page %d of size %d overflows OFFSET", p, sz))
 	}
-	return q.Limit(sz).Offset((p - 1) * sz)
+	return c.setLimit(intArg{v: sz, ok: true}).setOffset(intArg{v: (p - 1) * sz, ok: true})
 }
 
 // LockOption modifies a row-locking clause.
@@ -275,29 +325,33 @@ func Of(srcs ...Source) LockOption {
 	}
 }
 
-func (q Select[R]) lock(strength string, opts []LockOption) Select[R] {
-	q = q.clone()
+func (c *selectCore) lock(strength string, opts []LockOption) *selectCore {
+	c = c.clone()
 	l := ast.Lock{Strength: strength}
 	for _, o := range opts {
 		o(&l)
 	}
-	q.st.Locks = append(slices.Clip(q.st.Locks), l)
-	return q
+	c.st.Locks = append(slices.Clip(c.st.Locks), l)
+	return c
 }
 
 // ForUpdate adds FOR UPDATE.
-func (q Select[R]) ForUpdate(opts ...LockOption) Select[R] { return q.lock("UPDATE", opts) }
+func (q Select[R]) ForUpdate(opts ...LockOption) Select[R] {
+	return q.next(q.c.lock("UPDATE", opts))
+}
 
 // ForNoKeyUpdate adds FOR NO KEY UPDATE.
 func (q Select[R]) ForNoKeyUpdate(opts ...LockOption) Select[R] {
-	return q.lock("NO KEY UPDATE", opts)
+	return q.next(q.c.lock("NO KEY UPDATE", opts))
 }
 
 // ForShare adds FOR SHARE.
-func (q Select[R]) ForShare(opts ...LockOption) Select[R] { return q.lock("SHARE", opts) }
+func (q Select[R]) ForShare(opts ...LockOption) Select[R] { return q.next(q.c.lock("SHARE", opts)) }
 
 // ForKeyShare adds FOR KEY SHARE.
-func (q Select[R]) ForKeyShare(opts ...LockOption) Select[R] { return q.lock("KEY SHARE", opts) }
+func (q Select[R]) ForKeyShare(opts ...LockOption) Select[R] {
+	return q.next(q.c.lock("KEY SHARE", opts))
+}
 
 // Into replaces the projection, changing the row type to R2. Every other
 // clause is kept:
@@ -307,43 +361,39 @@ func (q Select[R]) ForKeyShare(opts ...LockOption) Select[R] { return q.lock("KE
 //	    sqlcx.Bind(u.Name, func(r *Summary) *string { return &r.Name }),
 //	).All(ctx, db)
 func (q Select[R]) Into[R2 any](ps ...Projection[R2]) Select[R2] {
-	return Select[R2]{
-		st:           q.st,
-		proj:         slices.Clone(ps),
-		sources:      q.sources,
-		orderKeys:    q.orderKeys,
-		limit:        q.limit,
-		defaultOrder: q.defaultOrder,
-		checkStable:  q.checkStable,
-		assumeStable: q.assumeStable,
-		seek:         q.seek,
-		err:          q.err,
-	}
+	return Select[R2]{c: q.c, proj: slices.Clone(ps)}
 }
 
 // Values replaces the projection with the single expression e, producing a
 // single-column query usable with InQuery, CompareAnyQuery, as a scalar
 // subquery, or executed directly.
 func (q Select[R]) Values[V any](e Typed[V]) Values[V] {
-	return Values[V]{q: q.Into(Field[V]{
+	return Values[V]{q: Select[V]{c: q.c, proj: []Projection[V]{valueField[V](e)}}}
+}
+
+// valueField scans the single expression e into the row value itself.
+func valueField[V any](e Expr) Field[V] {
+	return Field[V]{
 		item: ast.SelectItem{X: exprNode(e)},
 		bind: func(v *V) rowBinding { return rowBinding{targets: []any{v}} },
-	})}
+	}
 }
 
 // RequireStableOrder makes Build fail unless the ORDER BY covers a NOT NULL
 // unique key of every source, which guarantees deterministic pagination.
 func (q Select[R]) RequireStableOrder() Select[R] {
-	q.checkStable = true
-	return q
+	c := q.c.clone()
+	c.checkStable = true
+	return q.next(c)
 }
 
 // AssumeStableOrder disables the order-stability check of SeekAfter and
 // RequireStableOrder, for orders whose uniqueness the caller guarantees
 // (for example over derived tables, whose keys are unknown).
 func (q Select[R]) AssumeStableOrder() Select[R] {
-	q.assumeStable = true
-	return q
+	c := q.c.clone()
+	c.assumeStable = true
+	return q.next(c)
 }
 
 // SeekAfter implements keyset (cursor) pagination: it sets ORDER BY to the
@@ -352,28 +402,30 @@ func (q Select[R]) AssumeStableOrder() Select[R] {
 // key of every source (checked at Build) unless AssumeStableOrder is used.
 //
 //	q.SeekAfter(u.CreatedAt.Desc().After(cur.CreatedAt), u.ID.Desc().After(cur.ID)).Limit(20)
-func (q Select[R]) SeekAfter(keys ...SeekKey) Select[R] {
+func (q Select[R]) SeekAfter(keys ...SeekKey) Select[R] { return q.next(q.c.seekAfter(keys)) }
+
+func (c *selectCore) seekAfter(keys []SeekKey) *selectCore {
 	if len(keys) == 0 {
-		return q.fail(errors.New("sqlcx: SeekAfter requires at least one key"))
+		return c.fail(errors.New("sqlcx: SeekAfter requires at least one key"))
 	}
-	q = q.clone()
-	if q.defaultOrder {
-		q.st.OrderBy = nil
-		q.orderKeys = nil
-		q.defaultOrder = false
+	c = c.clone()
+	if c.defaultOrder {
+		c.st.OrderBy = nil
+		c.orderKeys = nil
+		c.defaultOrder = false
 	}
-	if len(q.st.OrderBy) > 0 {
-		return q.fail(errors.New("sqlcx: SeekAfter cannot be combined with OrderBy; the seek keys define the order"))
+	if len(c.st.OrderBy) > 0 {
+		return c.fail(errors.New("sqlcx: SeekAfter cannot be combined with OrderBy; the seek keys define the order"))
 	}
-	q.seek = slices.Clone(keys)
+	c.seek = slices.Clone(keys)
 	terms := make([]OrderTerm, len(keys))
 	for i, k := range keys {
 		terms[i] = k.order
 	}
-	q.st.OrderBy = orderItems(terms)
-	q.orderKeys = orderKeysOf(terms)
-	q.st.Where = whereAnd(q.st.Where, []Typed[bool]{seekCond(keys)})
-	return q
+	c.st.OrderBy = orderItems(terms)
+	c.orderKeys = orderKeysOf(terms)
+	c.st.Where = whereAnd(c.st.Where, []Typed[bool]{seekCond(keys)})
+	return c
 }
 
 // seekCond builds the keyset predicate. Uniform directions use a row
@@ -482,19 +534,22 @@ func checkOrderStable(sources []*relation, keys []*columnKey, nullsMustBeAbsent 
 	return nil
 }
 
-func (q Select[R]) render() ast.Node {
-	if q.err != nil {
-		return ast.ErrNode{Err: q.err}
+// render renders the statement with the select list items.
+func (c *selectCore) render(items []ast.SelectItem) ast.Node {
+	if c.err != nil {
+		return ast.ErrNode{Err: c.err}
 	}
-	if !q.assumeStable && (q.checkStable || q.seek != nil) {
-		if err := checkOrderStable(q.sources, q.orderKeys, q.seek != nil); err != nil {
+	if !c.assumeStable && (c.checkStable || c.seek != nil) {
+		if err := checkOrderStable(c.sources, c.orderKeys, c.seek != nil); err != nil {
 			return ast.ErrNode{Err: err}
 		}
 	}
-	st := *q.st
-	st.Items = selectItemsOf(q.proj)
+	st := c.st
+	st.Items = items
 	return &st
 }
+
+func (q Select[R]) render() ast.Node { return q.c.render(selectItemsOf(q.proj)) }
 
 func (q Select[R]) outputColumns() int { return len(selectItemsOf(q.proj)) }
 
@@ -507,13 +562,18 @@ func (q Select[R]) SQL() (string, error) {
 	return s, err
 }
 
-// All executes the query and scans every row.
-func (q Select[R]) All(ctx context.Context, db DB) ([]R, error) {
-	sql, args, err := q.Build()
+// query renders the statement and sends it to db.
+func (c *selectCore) query(ctx context.Context, db DB, items []ast.SelectItem) (pgx.Rows, error) {
+	sql, args, err := ast.Render(c.render(items))
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(ctx, sql, args...)
+	return db.Query(ctx, sql, args...)
+}
+
+// All executes the query and scans every row.
+func (q Select[R]) All(ctx context.Context, db DB) ([]R, error) {
+	rows, err := q.c.query(ctx, db, selectItemsOf(q.proj))
 	if err != nil {
 		return nil, err
 	}
@@ -554,15 +614,7 @@ func (q Select[R]) AllPtrsAndCount(ctx context.Context, db DB) ([]*R, int64, err
 // when there is none and ErrTooManyRows when there is more than one. A
 // LIMIT 2 is added when the query has no LIMIT.
 func (q Select[R]) One(ctx context.Context, db DB) (R, error) {
-	if q.st.Limit == nil {
-		q = q.Limit(2)
-	}
-	sql, args, err := q.Build()
-	if err != nil {
-		var zero R
-		return zero, err
-	}
-	rows, err := db.Query(ctx, sql, args...)
+	rows, err := q.c.oneQuery(ctx, db, selectItemsOf(q.proj))
 	if err != nil {
 		var zero R
 		return zero, err
@@ -570,26 +622,33 @@ func (q Select[R]) One(ctx context.Context, db DB) (R, error) {
 	return single(rows, q.proj, true)
 }
 
+func (c *selectCore) oneQuery(ctx context.Context, db DB, items []ast.SelectItem) (pgx.Rows, error) {
+	if c.st.Limit == nil {
+		c = c.setLimit(intArg{v: 2, ok: true})
+	}
+	return c.query(ctx, db, items)
+}
+
 // First executes the query with LIMIT 1 and returns the first row, or
 // pgx.ErrNoRows. The query must have an ORDER BY; otherwise "first" is not
 // well defined and First returns ErrUnordered.
 func (q Select[R]) First(ctx context.Context, db DB) (R, error) {
-	var zero R
-	if len(q.st.OrderBy) == 0 {
-		return zero, ErrUnordered
-	}
-	if q.limit == nil || *q.limit > 1 {
-		q = q.Limit(1)
-	}
-	sql, args, err := q.Build()
+	rows, err := q.c.firstQuery(ctx, db, selectItemsOf(q.proj))
 	if err != nil {
-		return zero, err
-	}
-	rows, err := db.Query(ctx, sql, args...)
-	if err != nil {
+		var zero R
 		return zero, err
 	}
 	return single(rows, q.proj, false)
+}
+
+func (c *selectCore) firstQuery(ctx context.Context, db DB, items []ast.SelectItem) (pgx.Rows, error) {
+	if len(c.st.OrderBy) == 0 {
+		return nil, ErrUnordered
+	}
+	if c.limit == nil || *c.limit > 1 {
+		c = c.setLimit(intArg{v: 1, ok: true})
+	}
+	return c.query(ctx, db, items)
 }
 
 // Rows executes the query and yields rows one at a time. Breaking out of
@@ -598,12 +657,7 @@ func (q Select[R]) First(ctx context.Context, db DB) (R, error) {
 func (q Select[R]) Rows(ctx context.Context, db DB) iter.Seq2[R, error] {
 	return func(yield func(R, error) bool) {
 		var zero R
-		sql, args, err := q.Build()
-		if err != nil {
-			yield(zero, err)
-			return
-		}
-		rows, err := db.Query(ctx, sql, args...)
+		rows, err := q.c.query(ctx, db, selectItemsOf(q.proj))
 		if err != nil {
 			yield(zero, err)
 			return
@@ -629,8 +683,8 @@ func (q Select[R]) Rows(ctx context.Context, db DB) iter.Seq2[R, error] {
 // countStmt wraps the query as SELECT count(*) FROM (...) dropping ORDER BY,
 // LIMIT, OFFSET and locks, which do not affect the number of matching rows
 // for pagination purposes.
-func (q Select[R]) countStmt() ast.Node {
-	inner := q.render()
+func (c *selectCore) countStmt(items []ast.SelectItem) ast.Node {
+	inner := c.render(items)
 	st, ok := inner.(*ast.Select)
 	if !ok {
 		return inner
@@ -650,12 +704,18 @@ func (q Select[R]) countStmt() ast.Node {
 }
 
 // CountSQL renders the statement used by Count.
-func (q Select[R]) CountSQL() (string, []any, error) { return ast.Render(q.countStmt()) }
+func (q Select[R]) CountSQL() (string, []any, error) {
+	return ast.Render(q.c.countStmt(selectItemsOf(q.proj)))
+}
 
 // Count returns the number of rows the query matches, ignoring ORDER BY,
 // LIMIT and OFFSET.
 func (q Select[R]) Count(ctx context.Context, db DB) (int64, error) {
-	sql, args, err := q.CountSQL()
+	return q.c.count(ctx, db, selectItemsOf(q.proj))
+}
+
+func (c *selectCore) count(ctx context.Context, db DB, items []ast.SelectItem) (int64, error) {
+	sql, args, err := ast.Render(c.countStmt(items))
 	if err != nil {
 		return 0, err
 	}
@@ -666,7 +726,11 @@ func (q Select[R]) Count(ctx context.Context, db DB) (int64, error) {
 
 // ExistsSQL renders the statement used by Exists.
 func (q Select[R]) ExistsSQL() (string, []any, error) {
-	inner := q.render()
+	return q.c.existsSQL(selectItemsOf(q.proj))
+}
+
+func (c *selectCore) existsSQL(items []ast.SelectItem) (string, []any, error) {
+	inner := c.render(items)
 	if st, ok := inner.(*ast.Select); ok {
 		cp := *st
 		cp.Locks = nil
@@ -677,7 +741,11 @@ func (q Select[R]) ExistsSQL() (string, []any, error) {
 
 // Exists reports whether the query matches at least one row.
 func (q Select[R]) Exists(ctx context.Context, db DB) (bool, error) {
-	sql, args, err := q.ExistsSQL()
+	return q.c.exists(ctx, db, selectItemsOf(q.proj))
+}
+
+func (c *selectCore) exists(ctx context.Context, db DB, items []ast.SelectItem) (bool, error) {
+	sql, args, err := c.existsSQL(items)
 	if err != nil {
 		return false, err
 	}

@@ -26,6 +26,9 @@ type File struct {
 	Imports     *Imports
 	Tables      []Table
 	Views       []View
+	// Lazy generates accessor functions instead of package-level variables
+	// (manifest.Options.LazyTables).
+	Lazy bool
 }
 
 // Table is one table descriptor.
@@ -219,8 +222,26 @@ func writeScanner(b *bytes.Buffer, name, model string, cols []Column) {
 	b.WriteString("}\n}\n\n")
 }
 
+// writeInstance writes the unaliased instance of a table or view: a
+// package-level variable, or with lazy an accessor function that builds it
+// on first use. Nothing may reference ctor at package initialisation in
+// lazy mode, otherwise the linker keeps every descriptor.
+func writeInstance(b *bytes.Buffer, lazy bool, doc, name, typ, ctor string) {
+	if !lazy {
+		fmt.Fprintf(b, "// %s is %s.\nvar %s = %s\n\n", name, doc, name, ctor)
+		return
+	}
+	holder := "lazy" + name
+	fmt.Fprintf(b, "// %s returns %s. It is built on first use, so the\n// linker drops the descriptors a program never references.\n", name, doc)
+	fmt.Fprintf(b, "func %s() %s {\n\t%s.once.Do(func() { %s.v = %s })\n\treturn %s.v\n}\n\n", name, typ, holder, holder, ctor, holder)
+	fmt.Fprintf(b, "var %s struct {\n\tonce sync.Once\n\tv %s\n}\n\n", holder, typ)
+}
+
 // Generate renders the file.
 func Generate(f *File) ([]byte, error) {
+	if f.Lazy && (len(f.Tables) > 0 || len(f.Views) > 0) {
+		f.Imports.Add("sync", "sync")
+	}
 	var body bytes.Buffer
 	for _, t := range f.Tables {
 		scanner := "scan" + t.TypeName
@@ -234,7 +255,7 @@ func Generate(f *File) ([]byte, error) {
 		fmt.Fprintf(&body, "type %s struct {\n\t*sqlcx.Table[%s]\n\n", t.TypeName, t.Model)
 		writeColumns(&body, t.Model, t.Columns)
 		body.WriteString("}\n\n")
-		fmt.Fprintf(&body, "// %s is table %q without an alias.\nvar %s = New%s(\"\")\n\n", t.VarName, t.Display, t.VarName, t.TypeName)
+		writeInstance(&body, f.Lazy, fmt.Sprintf("table %q without an alias", t.Display), t.VarName, t.TypeName, "New"+t.TypeName+`("")`)
 		fmt.Fprintf(&body, "// New%s returns the descriptor of table %q under alias (\"\" for none).\n", t.TypeName, t.Display)
 		fmt.Fprintf(&body, "func New%s(alias string) %s {\n", t.TypeName, t.TypeName)
 		fmt.Fprintf(&body, "\tt := sqlcx.NewTable(sqlcx.TableDef[%s]{\n\t\tSchema: %q,\n\t\tName: %q,\n\t\tAlias: alias,\n\t\tUniqueKeys: %s,\n\t\tScan: %s,\n\t})\n",
@@ -253,7 +274,7 @@ func Generate(f *File) ([]byte, error) {
 		fmt.Fprintf(&body, "type %s struct {\n\t*sqlcx.QueryView[%s]\n\n", v.TypeName, v.Row)
 		writeColumns(&body, v.Row, v.Columns)
 		body.WriteString("}\n\n")
-		fmt.Fprintf(&body, "// %s is the dynamic variant of the sqlc query %s.\nvar %s = %s()\n\n", v.VarName, v.QueryName, v.VarName, ctor)
+		writeInstance(&body, f.Lazy, "the dynamic variant of the sqlc query "+v.QueryName, v.VarName, v.TypeName, ctor+"()")
 		fmt.Fprintf(&body, "func %s() %s {\n\tv := sqlcx.NewQueryView(%q, sqlcx.QueryTemplate{\n\t\tSegments: []string{\n", ctor, v.TypeName, v.Alias)
 		for _, s := range v.Segments {
 			fmt.Fprintf(&body, "\t\t\t%s,\n", goString(s))

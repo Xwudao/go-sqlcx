@@ -48,6 +48,13 @@ type Options struct {
 	UniqueKeys map[string][][]string `json:"unique_keys,omitempty"`
 	// SkipTables excludes tables ("table" or "schema.table").
 	SkipTables []string `json:"skip_tables,omitempty"`
+	// LazyTables generates an accessor function per table and query view
+	// (dynamic.Users()) instead of a package-level variable
+	// (dynamic.Users). Variables are built at program start, which forces
+	// the linker to keep the generic code of every table; accessors build
+	// the descriptor on first use, so the code of tables a program never
+	// references is dropped. Recommended for large schemas.
+	LazyTables bool `json:"lazy_tables,omitempty"`
 }
 
 // Schema is one catalog schema.

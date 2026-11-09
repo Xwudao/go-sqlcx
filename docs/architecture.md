@@ -165,15 +165,23 @@ SELECT "q"."col1", ... FROM (<sqlc 原查询>) AS "q" WHERE <动态> ORDER BY <�
 - 运算符优先级按 PostgreSQL 文档建模，必要处自动加括号。
 - NULL：空 `IN` → `FALSE`、空 `NOT IN` → `TRUE`；提供 `IsDistinctFrom`；文档说明 `<>`、`NOT IN (子查询)` 的三值逻辑陷阱。
 - `UPDATE` / `DELETE` 没有 WHERE（含“所有可选条件都为空”）时返回 `ErrNoWhere`，必须显式 `AllowFullTable()`。
-- 构建器不可变（值语义 + 写时复制切片），AST 节点创建后不再修改，渲染不修改节点；共享基础查询可在多个 goroutine 中派生（`TestConcurrentBuild` 在 `-race` 下运行）。
+- 构建器不可变（值语义 + 写时复制切片），AST 节点创建后不再修改，渲染不修改节点；共享基础查询可在多个 goroutine 中派生（`TestConcurrentBuild` 在 `-race` 下运行，`TestBuildersAreImmutable` 覆盖所有构建器的分叉与错误分支）。
 - 同一结构总是渲染出相同 SQL（golden 测试会二次渲染比较），利于 pgx 语句缓存。
 - **Raw 信任边界**：`Raw` / `RawCond` 的 SQL 文本原样插入，必须是开发者写的常量；`?` 为占位符（字符串、注释、带引号标识符、美元引号内的 `?` 不计），`??` 表示字面 `?`；拒绝显式 `$n`；参数一律绑定。
 
-### 4.5 执行
+### 4.5 代码体积
+
+泛型方法按类型实参的形状（shape）单态化，不同的 Model 结构体是不同的形状，所以 `Select[M]`、`Insert[M]` 等的每个方法都会为每张表各编译一份；引入 `text/template` 的程序还会保留可达类型的全部导出方法。因此：
+
+- **构建器是薄包装**：`Select[R]` 只有 `{c *selectCore; proj []Projection[R]}`，子句状态和逻辑都在非泛型的 `selectCore` 上，泛型方法只做一次转发；`Update`/`Delete`/`Insert`/`Conflict`/`Upsert` 同理（`updateCore`、`deleteCore`、`insertCore`）。只有真正依赖行类型的部分（投影、扫描、`Insert.Values` 读取字段）留在泛型代码里。新增构建器方法时把逻辑写在 core 上。
+- **整数参数**：`Limit[N Integer]` 等经 `toIntArg[N]` 转成非泛型的 `intArg`，该函数只按整数类型实例化，不随行类型重复。
+- **`lazy_tables`**：生成访问函数代替包级变量，未引用的表不会在初始化时被构建，链接器可整体删除其代码。
+
+### 4.6 执行
 
 最小接口 `DB`（`Exec`/`Query`/`QueryRow`），与 sqlc 的 `DBTX` 相同，`*pgxpool.Pool`、`*pgx.Conn`、`pgx.Tx` 直接满足。`All`、`One`（多行返回 `ErrTooManyRows`，自动 `LIMIT 2`）、`First`（要求 ORDER BY）、`Rows`（`iter.Seq2`）、`Count`、`Exists`、`Exec`、`Build`。pgx 错误原样返回（`pgx.ErrNoRows`、`*pgconn.PgError`）。
 
-### 4.6 分页稳定性
+### 4.7 分页稳定性
 
 link 阶段从 DDL（`CREATE TABLE` 内联/表级约束、`ALTER TABLE ADD/DROP CONSTRAINT`、非部分且非表达式的 `CREATE UNIQUE INDEX`、表/列/约束/索引重命名、`DROP`）提取唯一键，生成到表描述中，也可用插件选项 `unique_keys` 补充。`SeekAfter`（keyset）与 `RequireStableOrder` 要求 ORDER BY 覆盖**每个**来源的一个“全部列 NOT NULL”的唯一键；keyset 还要求排序列 NOT NULL。规则是保守的：多对一 JOIN 也会被要求，确认安全时用 `AssumeStableOrder()`。
 

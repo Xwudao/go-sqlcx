@@ -68,6 +68,7 @@ sql:
           # queries: ["*"]          # 为哪些 sqlc 查询生成动态变体（也可用 -- sqlcx:dynamic 注释）
           # unique_keys: {events: [[tenant_id, seq]]}   # 补充唯一键（用于分页稳定性校验）
           # skip_tables: [schema_migrations]
+          # lazy_tables: true       # 生成访问函数 dynamic.Users() 代替包级变量（推荐，见下文「二进制体积」）
           # models: internal/db     # 不用 gen.go 时指定 sqlc Go 包目录
           # output: sqlcx_gen.go
 ```
@@ -117,6 +118,22 @@ func (t UsersTable) As(alias string) UsersTable
 ```
 
 类型参数依次为：sqlc Model、Model 字段类型、比较用的非空值类型、可空性。
+
+### 二进制体积与 `lazy_tables`
+
+描述符是泛型类型，Go 会为每张表的 Model 单独实例化一份方法；而程序只要间接引入
+`text/template`、`html/template`（多数 Web 框架都会），链接器就会保留可达类型的全部导出方法。
+默认的包级变量 `var Users = NewUsersTable("")` 在程序启动时为每张表构建描述符，
+因此**即使从未使用，每张表的整套代码也会进入二进制**。
+
+开启 `lazy_tables: true` 后改为生成访问函数，描述符在首次调用时构建，未被引用的表会被链接器整体删除：
+
+```go
+func Users() UsersTable // 首次调用时构建，之后返回同一个值
+```
+
+调用方式由 `dynamic.Users` 变为 `dynamic.Users()`（动态查询变体同理）。在一个 57 张表、实际只用到 24 张的项目中，
+开启后二进制减少约 15 MB。表越多、用到的比例越低，收益越大；新项目建议直接开启。
 
 ## 动态 WHERE
 

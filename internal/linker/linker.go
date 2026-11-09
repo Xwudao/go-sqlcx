@@ -76,6 +76,7 @@ func Link(t config.Target) (*codegen.File, error) {
 		SQLCVersion: m.SQLCVersion,
 		Imports:     l.imports,
 		ModelsPath:  pkg.PkgPath,
+		Lazy:        opts.LazyTables,
 	}
 	l.imports.Add("github.com/Xwudao/go-sqlcx/sqlcx", "sqlcx")
 
