@@ -57,6 +57,10 @@ type colInfo struct {
 }
 
 func (c *colInfo) ref() ast.Node { return c.node }
+
+// Share key allocation across the Asc, Desc and Sort column wrappers.
+//
+//go:noinline
 func (c *colInfo) key() *columnKey {
 	return &columnKey{owner: c.owner, name: c.name, notNull: c.notNull}
 }

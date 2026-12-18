@@ -54,6 +54,11 @@ func goldenCases() map[string]builder {
 	))
 	return map[string]builder{
 		"where_basic": u.Query().Where(u.Status.Eq(db.UserStatusActive), u.Age.Gte(18)).OrderBy(u.CreatedAt.Desc()).Limit(20),
+		"where_promoted": u.Query().Where(
+			u.Status.IsDistinctFrom(db.UserStatusActive), u.Nickname.IsNotDistinctFrom("Ada"),
+			sqlcx.Or(u.Age.NotBetween(18, 65), u.ManagerID.IsNull()),
+			u.Name.NotILike("test%"), u.ID.Gte(42), u.ID.NeExpr(u.ManagerID),
+		).OrderBy(u.ID.Sort(true)).RequireStableOrder(),
 		"where_nested": u.Query().Where(
 			sqlcx.Or(u.Name.ILike("%a%"), sqlcx.And(u.Age.Between(1, 9), sqlcx.Not(u.Tags.Has("x")))),
 			u.Email.In(), u.Email.NotIn(), u.ID.EqAny([]int64{1, 2}),

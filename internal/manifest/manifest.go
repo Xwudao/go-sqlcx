@@ -46,6 +46,9 @@ type Options struct {
 	// UniqueKeys declares additional unique keys ("table" or
 	// "schema.table" -> list of column lists) for order-stability checks.
 	UniqueKeys map[string][][]string `json:"unique_keys,omitempty"`
+	// IncludeTables selects table descriptors only. Preserve an explicit
+	// empty list (none) across manifest round trips; nil means all.
+	IncludeTables []string `json:"include_tables,omitzero"`
 	// SkipTables excludes tables ("table" or "schema.table").
 	SkipTables []string `json:"skip_tables,omitempty"`
 	// LazyTables generates an accessor function per table and query view

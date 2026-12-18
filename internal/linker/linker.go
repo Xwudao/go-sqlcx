@@ -46,6 +46,10 @@ func Link(t config.Target) (*codegen.File, error) {
 		return nil, fmt.Errorf("invalid Go package name %q (set the plugin option \"package\")", pkgName)
 	}
 
+	tables, err := selectTables(m.Schemas, opts)
+	if err != nil {
+		return nil, err
+	}
 	pkg, err := loadModels(t.ModelsDir)
 	if err != nil {
 		return nil, err
@@ -80,19 +84,12 @@ func Link(t config.Target) (*codegen.File, error) {
 	}
 	l.imports.Add("github.com/Xwudao/go-sqlcx/sqlcx", "sqlcx")
 
-	keys, err := l.uniqueKeys()
-	if err != nil {
-		return nil, err
-	}
-	skip := map[string]bool{}
-	for _, s := range opts.SkipTables {
-		skip[s] = true
-	}
-	for _, s := range m.Schemas {
-		for _, tb := range s.Tables {
-			if skip[tb.Name] || skip[tb.Schema+"."+tb.Name] {
-				continue
-			}
+	if len(tables) > 0 {
+		keys, err := l.uniqueKeys()
+		if err != nil {
+			return nil, err
+		}
+		for _, tb := range tables {
 			to, err := l.table(tb, keys)
 			if err != nil {
 				return nil, err
@@ -121,6 +118,45 @@ func Link(t config.Target) (*codegen.File, error) {
 		}
 	}
 	return file, nil
+}
+
+// selectTables preserves catalog order. Validate against the full catalog,
+// even when skip_tables removes every match.
+func selectTables(schemas []manifest.Schema, opts manifest.Options) ([]manifest.Table, error) {
+	var out []manifest.Table
+	include := make(map[string]bool, len(opts.IncludeTables))
+	for _, name := range opts.IncludeTables {
+		include[name] = false // requested, not yet matched
+	}
+	skip := make(map[string]bool, len(opts.SkipTables))
+	for _, name := range opts.SkipTables {
+		skip[name] = true
+	}
+	for _, schema := range schemas {
+		for _, tb := range schema.Tables {
+			qualified := tb.Schema + "." + tb.Name
+			_, bare := include[tb.Name]
+			_, exact := include[qualified]
+			if opts.IncludeTables != nil && !bare && !exact {
+				continue
+			}
+			if bare {
+				include[tb.Name] = true
+			}
+			if exact {
+				include[qualified] = true
+			}
+			if !skip[tb.Name] && !skip[qualified] {
+				out = append(out, tb)
+			}
+		}
+	}
+	for _, name := range opts.IncludeTables {
+		if !include[name] {
+			return nil, fmt.Errorf("plugin option include_tables lists %q, but sqlc reported no such table", name)
+		}
+	}
+	return out, nil
 }
 
 func schemaOrEmpty(schema, def string) string {

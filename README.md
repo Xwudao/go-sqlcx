@@ -67,6 +67,7 @@ sql:
           package: dynamic
           # queries: ["*"]          # 为哪些 sqlc 查询生成动态变体（也可用 -- sqlcx:dynamic 注释）
           # unique_keys: {events: [[tenant_id, seq]]}   # 补充唯一键（用于分页稳定性校验）
+          # include_tables: [users, audit.events]  # 仅生成这些表的描述符；[] 不生成表描述符
           # skip_tables: [schema_migrations]
           # lazy_tables: true       # 生成访问函数 dynamic.Users() 代替包级变量（推荐，见下文「二进制体积」）
           # models: internal/db     # 不用 gen.go 时指定 sqlc Go 包目录
@@ -118,6 +119,16 @@ func (t UsersTable) As(alias string) UsersTable
 ```
 
 类型参数依次为：sqlc Model、Model 字段类型、比较用的非空值类型、可空性。
+
+### 表白名单 `include_tables`
+
+省略时默认选择所有表；`include_tables: []` 不生成表描述符。裸名 `users` 匹配各 schema
+中的同名表，`public.users` 只匹配指定 schema。先按 sqlc 目录校验白名单并选择，再应用
+`skip_tables` 排除；白名单中的未知表会在 link 时报错，即使也写在排除列表中。
+
+白名单不影响 sqlc Model、静态查询或通过 `queries`、`-- sqlcx:dynamic` 选择的动态查询。
+它与 `lazy_tables` 可独立使用。缩小白名单能减少生成源码，但如果链接器已剔除未使用的表，
+二进制不一定变小。
 
 ### 二进制体积与 `lazy_tables`
 

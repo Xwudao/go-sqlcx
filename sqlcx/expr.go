@@ -58,12 +58,12 @@ func (e Value[V]) IsNotNull() Cond { return postfix(e.n, "IS NOT NULL") }
 
 // IsDistinctFrom is the NULL-safe inequality e IS DISTINCT FROM v.
 func (e Value[V]) IsDistinctFrom(v V) Cond {
-	return binary(e.n, "IS DISTINCT FROM", param(v), ast.PrecIs)
+	return binaryParam(e.n, "IS DISTINCT FROM", v, ast.PrecIs)
 }
 
 // IsNotDistinctFrom is the NULL-safe equality e IS NOT DISTINCT FROM v.
 func (e Value[V]) IsNotDistinctFrom(v V) Cond {
-	return binary(e.n, "IS NOT DISTINCT FROM", param(v), ast.PrecIs)
+	return binaryParam(e.n, "IS NOT DISTINCT FROM", v, ast.PrecIs)
 }
 
 // IsDistinctFromExpr is the NULL-safe inequality against another expression.
@@ -95,10 +95,10 @@ type Comparable[V any] struct{ Value[V] }
 func (Comparable[V]) withNode(n ast.Node) Comparable[V] { return Comparable[V]{Value[V]{n}} }
 
 // Eq reports e = v.
-func (e Comparable[V]) Eq(v V) Cond { return compare(e.n, "=", param(v)) }
+func (e Comparable[V]) Eq(v V) Cond { return binaryParam(e.n, "=", v, ast.PrecCompare) }
 
 // Ne reports e <> v. NULL values of e never match; see IsDistinctFrom.
-func (e Comparable[V]) Ne(v V) Cond { return compare(e.n, "<>", param(v)) }
+func (e Comparable[V]) Ne(v V) Cond { return binaryParam(e.n, "<>", v, ast.PrecCompare) }
 
 // EqExpr reports e = o.
 func (e Comparable[V]) EqExpr(o Typed[V]) Cond { return compare(e.n, "=", o.node()) }
@@ -157,16 +157,16 @@ func (Ordered[V]) withNode(n ast.Node) Ordered[V] { return Ordered[V]{Comparable
 func (Ordered[V]) ordered()                       {}
 
 // Gt reports e > v.
-func (e Ordered[V]) Gt(v V) Cond { return compare(e.n, ">", param(v)) }
+func (e Ordered[V]) Gt(v V) Cond { return binaryParam(e.n, ">", v, ast.PrecCompare) }
 
 // Gte reports e >= v.
-func (e Ordered[V]) Gte(v V) Cond { return compare(e.n, ">=", param(v)) }
+func (e Ordered[V]) Gte(v V) Cond { return binaryParam(e.n, ">=", v, ast.PrecCompare) }
 
 // Lt reports e < v.
-func (e Ordered[V]) Lt(v V) Cond { return compare(e.n, "<", param(v)) }
+func (e Ordered[V]) Lt(v V) Cond { return binaryParam(e.n, "<", v, ast.PrecCompare) }
 
 // Lte reports e <= v.
-func (e Ordered[V]) Lte(v V) Cond { return compare(e.n, "<=", param(v)) }
+func (e Ordered[V]) Lte(v V) Cond { return binaryParam(e.n, "<=", v, ast.PrecCompare) }
 
 // GtExpr reports e > o.
 func (e Ordered[V]) GtExpr(o Typed[V]) Cond { return compare(e.n, ">", o.node()) }
@@ -182,12 +182,12 @@ func (e Ordered[V]) LteExpr(o Typed[V]) Cond { return compare(e.n, "<=", o.node(
 
 // Between reports e BETWEEN lo AND hi (inclusive).
 func (e Ordered[V]) Between(lo, hi V) Cond {
-	return Cond{boolOf(&ast.Between{X: e.n, Lo: param(lo), Hi: param(hi)})}
+	return betweenParams(e.n, lo, hi, false)
 }
 
 // NotBetween reports e NOT BETWEEN lo AND hi.
 func (e Ordered[V]) NotBetween(lo, hi V) Cond {
-	return Cond{boolOf(&ast.Between{X: e.n, Lo: param(lo), Hi: param(hi), Not: true})}
+	return betweenParams(e.n, lo, hi, true)
 }
 
 // BetweenExpr reports e BETWEEN lo AND hi for expression bounds.
@@ -202,36 +202,36 @@ func (Text[V]) withNode(n ast.Node) Text[V] { return Text[V]{Ordered[V]{Comparab
 func (Text[V]) textual()                    {}
 
 // Like reports e LIKE pattern. Use EscapeLike for untrusted fragments.
-func (e Text[V]) Like(pattern string) Cond { return binary(e.n, "LIKE", param(pattern), ast.PrecRange) }
+func (e Text[V]) Like(pattern string) Cond { return binaryParam(e.n, "LIKE", pattern, ast.PrecRange) }
 
 // NotLike reports e NOT LIKE pattern.
 func (e Text[V]) NotLike(pattern string) Cond {
-	return binary(e.n, "NOT LIKE", param(pattern), ast.PrecRange)
+	return binaryParam(e.n, "NOT LIKE", pattern, ast.PrecRange)
 }
 
 // ILike reports e ILIKE pattern (case-insensitive).
 func (e Text[V]) ILike(pattern string) Cond {
-	return binary(e.n, "ILIKE", param(pattern), ast.PrecRange)
+	return binaryParam(e.n, "ILIKE", pattern, ast.PrecRange)
 }
 
 // NotILike reports e NOT ILIKE pattern.
 func (e Text[V]) NotILike(pattern string) Cond {
-	return binary(e.n, "NOT ILIKE", param(pattern), ast.PrecRange)
+	return binaryParam(e.n, "NOT ILIKE", pattern, ast.PrecRange)
 }
 
 // SimilarTo reports e SIMILAR TO pattern.
 func (e Text[V]) SimilarTo(pattern string) Cond {
-	return binary(e.n, "SIMILAR TO", param(pattern), ast.PrecRange)
+	return binaryParam(e.n, "SIMILAR TO", pattern, ast.PrecRange)
 }
 
 // MatchRegex reports e ~ pattern (POSIX regular expression).
 func (e Text[V]) MatchRegex(pattern string) Cond {
-	return binary(e.n, "~", param(pattern), ast.PrecOther)
+	return binaryParam(e.n, "~", pattern, ast.PrecOther)
 }
 
 // MatchRegexFold reports e ~* pattern (case-insensitive POSIX regex).
 func (e Text[V]) MatchRegexFold(pattern string) Cond {
-	return binary(e.n, "~*", param(pattern), ast.PrecOther)
+	return binaryParam(e.n, "~*", pattern, ast.PrecOther)
 }
 
 // HasPrefix reports e LIKE 'prefix%' with prefix escaped.
@@ -408,13 +408,29 @@ func int32Param[N Integer](what string, n N) ast.Node {
 func boolOf(n ast.Node) Comparable[bool] { return Comparable[bool]{Value[bool]{n}} }
 
 func compare(l ast.Node, op string, r ast.Node) Cond {
-	return Cond{boolOf(&ast.Binary{Op: op, L: l, R: r, P: ast.PrecCompare})}
+	return binary(l, op, r, ast.PrecCompare)
 }
 
+// Keep AST allocation out of the promoted methods on each concrete column
+// and its pointer. Inlining these builders duplicates the same code across
+// model, field and nullability types.
+//
+//go:noinline
+func binaryParam(l ast.Node, op string, v any, prec int) Cond {
+	return Cond{boolOf(&ast.Binary{Op: op, L: l, R: param(v), P: prec})}
+}
+
+//go:noinline
+func betweenParams(x ast.Node, lo, hi any, not bool) Cond {
+	return Cond{boolOf(&ast.Between{X: x, Lo: param(lo), Hi: param(hi), Not: not})}
+}
+
+//go:noinline
 func binary(l ast.Node, op string, r ast.Node, prec int) Cond {
 	return Cond{boolOf(&ast.Binary{Op: op, L: l, R: r, P: prec})}
 }
 
+//go:noinline
 func postfix(x ast.Node, op string) Cond {
 	return Cond{boolOf(&ast.Postfix{X: x, Op: op, P: ast.PrecIs})}
 }
